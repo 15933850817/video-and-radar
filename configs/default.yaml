@@ -1,0 +1,57 @@
+project:
+  name: radar4d_vision_nav
+  seed: 42
+
+bev:
+  x_min: 0.0
+  x_max: 16.0
+  y_min: -8.0
+  y_max: 8.0
+  z_min: -0.6
+  z_max: 2.2
+  grid_h: 32
+  grid_w: 32
+
+camera:
+  img_h: 64
+  img_w: 128
+  fx: 92.0
+  fy: 92.0
+  cx: 64.0
+  cy: 30.0
+  # Camera mounted 0.12m forward, 0.0m lateral, 0.35m above radar (in ego frame)
+  tx: 0.12
+  ty: 0.0
+  tz: 0.35
+  pitch_deg: 6.0  # slight downward tilt to observe road surface
+
+radar4d:
+  max_points: 256
+  min_snr_db: 5.0
+  max_elevation_z: 2.0
+  min_elevation_z: -0.5
+  num_accum_frames: 3
+
+model:
+  feat_dim: 24
+  height_anchors: [0.0, 0.35, 0.75, 1.25]
+  num_obstacle_classes: 3   # 0: static_obstacle, 1: pedestrian, 2: vehicle_cart
+  num_road_classes: 5       # 0: dry_drivable, 1: wet_water, 2: gravel_rough, 3: pothole_curb, 4: obstacle
+
+training:
+  num_train_samples: 320
+  num_val_samples: 64
+  num_test_samples: 80
+  batch_size: 16
+  epochs: 15
+  lr: 0.0035
+  weight_decay: 0.0001
+  modality_dropout_prob: 0.25
+  degradation_aug_prob: 0.48
+
+planning:
+  default_max_speed: 1.2
+  cautious_speed: 0.6
+  robot_radius: 0.45
+  emergency_stop_dist: 1.15
+  dt: 0.2

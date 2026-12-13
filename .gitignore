@@ -1,0 +1,127 @@
+# =============================================================================
+# Datasets, Sensor Recordings & Preprocessed Caches
+# =============================================================================
+/data/
+/datasets/
+/cache/
+*.bin
+*.npz
+*.npy
+*.h5
+*.hdf5
+*.parquet
+*.pcd
+*.las
+*.bag
+*.mcap
+*.db3
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.7z
+*.rar
+
+# =============================================================================
+# Model Weights, Checkpoints & Generated Outputs
+# =============================================================================
+/outputs/
+/checkpoints/
+/weights/
+*.pt
+*.pth
+*.ckpt
+*.onnx
+*.onnx.data
+*.engine
+*.trt
+*.tflite
+*.safetensors
+*.weights
+*.pb
+
+# =============================================================================
+# Videos & Large Media Files
+# =============================================================================
+*.mp4
+*.avi
+*.mov
+*.mkv
+*.webm
+*.flv
+*.wmv
+*.gif
+*.wav
+*.mp3
+*.flac
+*.m4a
+
+# =============================================================================
+# Secrets, Environment Variables & Keys
+# =============================================================================
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.jks
+secrets.*
+*secret*.json
+*secret*.yaml
+*secret*.yml
+credentials*.json
+*token*.json
+id_rsa*
+id_ed25519*
+
+# =============================================================================
+# Python, Packaging, Tests & Caches
+# =============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg-info/
+.eggs/
+build/
+dist/
+wheels/
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+htmlcov/
+.ipynb_checkpoints/
+
+# =============================================================================
+# Logs, Experiment Trackers & Temporary Files
+# =============================================================================
+*.log
+logs/
+runs/
+wandb/
+mlruns/
+tb_logs/
+tmp/
+temp/
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+
+# =============================================================================
+# OS & IDE Files
+# =============================================================================
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.iml
