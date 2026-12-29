@@ -50,6 +50,10 @@ class RadarTokenSelectorConfig:
     spatial_dilate_alpha: float = 0.20
     # Visual quality gating floor (prevents all-zero token norm collapse in frozen LLM)
     q_vis_floor: float = 0.15
+    # Training-free q_vis-adaptive hybrid scoring: S = S_rad_norm + lambda * gate(q_vis) * S_vis_norm
+    hybrid_vis_weight: float = 1.25
+    hybrid_q_low: float = 0.15
+    hybrid_q_high: float = 0.28
     # Optional adaptive budget shrink when q_vis drops below threshold
     adaptive_budget: bool = False
     min_radar_tokens_low_q: int = 8
@@ -280,6 +284,31 @@ class RadarGuidedTokenSelector(nn.Module):
             else:
                 sal_flat = radar_saliency.to(device=device, dtype=dtype).reshape(B, N_p)
                 scores = sal_flat + self.spatial_prior.to(device=device, dtype=dtype).unsqueeze(0)
+        elif strategy == "radar_vis_hybrid":
+            # Normalize both modalities to [0, 1] per frame; gate visual saliency smoothly to 0 under fog/night/glare
+            vis_raw = tokens_flat.norm(dim=-1)
+            vis_max = vis_raw.amax(dim=-1, keepdim=True).clamp(min=1e-6)
+            vis_norm = vis_raw / vis_max
+
+            if q_vis is not None:
+                q_flat = q_vis.to(device=device, dtype=dtype).reshape(B, 1).clamp(0.0, 1.0)
+                denom = max(self.cfg.hybrid_q_high - self.cfg.hybrid_q_low, 1e-4)
+                vis_trust = ((q_flat - self.cfg.hybrid_q_low) / denom).clamp(0.0, 1.0) ** 2
+            else:
+                vis_trust = torch.ones((B, 1), device=device, dtype=dtype)
+
+            if radar_saliency is not None:
+                rad_raw = radar_saliency.to(device=device, dtype=dtype).reshape(B, N_p)
+                rad_max = rad_raw.amax(dim=-1, keepdim=True).clamp(min=1e-6)
+                rad_norm = rad_raw / rad_max
+            else:
+                rad_norm = torch.zeros((B, N_p), device=device, dtype=dtype)
+
+            scores = (
+                rad_norm
+                + self.cfg.hybrid_vis_weight * vis_trust * vis_norm
+                + self.spatial_prior.to(device=device, dtype=dtype).unsqueeze(0)
+            )
         elif strategy == "vision_norm":
             scores = tokens_flat.norm(dim=-1)
         elif strategy == "random":
@@ -294,7 +323,7 @@ class RadarGuidedTokenSelector(nn.Module):
         gather_idx = topk_idx.unsqueeze(-1).expand(-1, -1, C)
         local_tokens = torch.gather(tokens_flat, dim=1, index=gather_idx)  # (B, k_local, C)
 
-        if strategy == "radar_guided" and self.cfg.num_global_tokens > 0:
+        if strategy in ("radar_guided", "radar_vis_hybrid") and self.cfg.num_global_tokens > 0:
             grid_2d = tokens_flat.reshape(B, H_p, W_p, C).permute(0, 3, 1, 2)
             global_pooled = F.adaptive_avg_pool2d(grid_2d, self.cfg.global_grid)
             global_tokens = global_pooled.flatten(2).transpose(1, 2)  # (B, G, C)

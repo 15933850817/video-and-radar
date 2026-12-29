@@ -103,3 +103,46 @@ def test_record_ugv_dataset_dry_run(tmp_path: Path) -> None:
     assert (scene_dir / "radar_tlv" / "000005.npz").exists()
     assert (scene_dir / "imu_odom.jsonl").exists()
     assert (scene_dir / "commands.json").exists()
+
+
+def test_radar_vis_hybrid_switches_to_radar_under_low_q_vis() -> None:
+    cfg = RadarTokenSelectorConfig(grid_h=16, grid_w=16, num_radar_tokens=8, global_grid=(2, 2))
+    selector = RadarGuidedTokenSelector(cfg)
+    tokens = torch.ones(1, 256, 16) * 0.1
+    # Distractor bright visual patch at index 0; true radar obstacle at index 136 (row=8, col=8)
+    tokens[0, 0, :] = 10.0
+    sal = torch.zeros(1, 16, 16)
+    sal[0, 8, 8] = 5.0
+
+    # Under high q_vis, both visual peak (0) and radar peak (136) are selected
+    out_clean = selector(tokens, radar_saliency=sal, q_vis=torch.tensor([0.8]), strategy="radar_vis_hybrid")
+    assert out_clean["tokens"].shape == (1, 12, 16)
+    assert 0 in out_clean["selected_indices"][0].tolist()
+    assert 136 in out_clean["selected_indices"][0].tolist()
+
+    # Under glare/fog (q_vis=0.05 < hybrid_q_low), visual distractor is suppressed; radar peak stays
+    out_adv = selector(tokens, radar_saliency=sal, q_vis=torch.tensor([0.05]), strategy="radar_vis_hybrid")
+    assert 136 in out_adv["selected_indices"][0].tolist()
+    assert 0 not in out_adv["selected_indices"][0].tolist()
+
+
+def test_depth_to_4d_radar_simulator_projects_obstacle() -> None:
+    from radar4d_nav.data.depth_to_radar4d import DepthTo4DRadarSimulator
+
+    H, W = 128, 128
+    depth_m = np.full((H, W), 9.0, dtype=np.float32)
+    depth_m[48:84, 48:84] = 2.5
+    sim = DepthTo4DRadarSimulator(seed=123)
+    K = sim.intrinsics_from_hfov(W, H, hfov_deg=90.0)
+    proj = sim.ego_to_cam_projection(K)
+    pts = sim.simulate(depth_m, K=K, ego_vel=(0.6, 0.0, 0.0))
+
+    assert pts.ndim == 2 and pts.shape[1] == 6
+    assert pts.shape[0] >= 20
+    assert np.all(np.isfinite(pts))
+    # Moving forward -> static obstacle yields negative radial Doppler on average
+    assert float(np.median(pts[:, 3])) < 0.0
+
+    sal = project_radar_points_to_patch_saliency(pts, proj, (W, H), RadarTokenSelectorConfig())
+    assert sal.shape == (16, 16)
+    assert float(sal.max()) > 0.0

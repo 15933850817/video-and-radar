@@ -130,7 +130,8 @@ def plot_pruning_results(summary: Dict, budgets: List[int], save_path: Path) -> 
     fig, axes = plt.subplots(1, 2, figsize=(11.5, 4.4), dpi=160)
     conditions = [("clean", "Clean"), ("fog_night", "Dense Fog + Night")]
     styles = {
-        "radar_guided": ("#1f77b4", "o", "Radar-Guided (Ours: Top-K + 2x2 Global)"),
+        "radar_vis_hybrid": ("#d62728", "D", "Radar+Vis Hybrid (Ours Full: q_vis-Gated)"),
+        "radar_guided": ("#1f77b4", "o", "Radar-Only Saliency + 2x2 Global"),
         "vision_norm": ("#ff7f0e", "s", "Pure Vision Norm Top-K"),
         "random": ("#7f7f7f", "^", "Random Top-K"),
     }
@@ -151,7 +152,7 @@ def plot_pruning_results(summary: Dict, budgets: List[int], save_path: Path) -> 
         ax.set_ylabel("Obstacle Object Recall@Patch (%)", fontsize=10)
         ax.set_ylim(0, 105)
         ax.grid(True, linestyle=":", alpha=0.55)
-        ax.legend(fontsize=8.2, loc="lower right")
+        ax.legend(fontsize=8.0, loc="lower right")
 
     fig.tight_layout()
     save_path.parent.mkdir(parents=True, exist_ok=True)
@@ -193,7 +194,7 @@ def main() -> None:
         "fog_night": ("extreme_fog_night", 0.85),
         "glare": ("glare", 0.85),
     }
-    strategies = ["radar_guided", "radar_only", "vision_norm", "random"]
+    strategies = ["radar_vis_hybrid", "radar_guided", "vision_norm", "random"]
 
     # Accumulators
     stats: Dict[str, Dict[str, Dict[str, Dict[str, float]]]] = {}
