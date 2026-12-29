@@ -1,0 +1,105 @@
+"""Unit tests for Tier-1 Training-Free RadarGuidedTokenSelector & UGV recorder."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from radar4d_nav.data.degradation import compute_image_quality_cues
+from radar4d_nav.models.radar_token_selector import (
+    RadarGuidedTokenSelector,
+    RadarTokenSelectorConfig,
+    estimate_q_vis_from_cues,
+    project_radar_points_to_patch_saliency,
+)
+
+
+def test_radar_guided_token_selector_shapes_and_order() -> None:
+    cfg = RadarTokenSelectorConfig(grid_h=16, grid_w=16, num_radar_tokens=20, global_grid=(2, 2))
+    selector = RadarGuidedTokenSelector(cfg)
+    tokens = torch.randn(2, 256, 64)
+    sal = torch.zeros(2, 16, 16)
+    sal[:, 8, 8] = 5.0
+    sal[:, 10, 5] = 4.0
+    q_vis = torch.tensor([0.9, 0.1])
+
+    out = selector(tokens, radar_saliency=sal, q_vis=q_vis, strategy="radar_guided")
+    assert out["tokens"].shape == (2, 24, 64)
+    assert out["selected_indices"].shape == (2, 20)
+    # Spatial order preserved
+    idx0 = out["selected_indices"][0]
+    assert bool(torch.all(idx0[1:] > idx0[:-1]))
+    # High-saliency patch (8*16 + 8 = 136) must be selected
+    assert 136 in idx0.tolist()
+    # Low q_vis sample must be attenuated relative to high q_vis
+    assert float(out["gate"][1].item()) < float(out["gate"][0].item())
+
+    # Original Uni-NaVid baseline strategy returns 64 tokens
+    out_u = selector(tokens, strategy="uniform_grid")
+    assert out_u["tokens"].shape == (2, 64, 64)
+
+
+def test_project_radar_points_filters_ground_and_projects_obstacles() -> None:
+    cfg = RadarTokenSelectorConfig(grid_h=16, grid_w=16, z_min=-0.5, z_max=2.0, filter_by_height=True)
+    # Simple pinhole camera looking along +X (cam Z = ego X, cam X = -ego Y, cam Y = -ego Z)
+    K = np.array([[200.0, 0.0, 112.0], [0.0, 200.0, 112.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+    R = np.array([[0.0, -1.0, 0.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]], dtype=np.float64)
+    proj = K @ np.hstack([R, np.zeros((3, 1))])
+
+    pts = np.array(
+        [
+            [5.0, 0.0, 0.2, 0.5, 10.0, 22.0],   # Valid obstacle dead-center
+            [3.0, 0.0, -1.8, 0.0, 10.0, 30.0],  # Ground clutter below z_min -> filtered
+        ],
+        dtype=np.float32,
+    )
+    sal = project_radar_points_to_patch_saliency(pts, proj, (224, 224), cfg)
+    assert sal.shape == (16, 16)
+    assert float(sal.max()) > 0.0
+    # Center obstacle projects near (row=7..8, col=7..8)
+    assert float(sal[7:9, 7:9].max()) == float(sal.max())
+
+
+def test_q_vis_monotonic_between_clean_and_dark() -> None:
+    rng = np.random.default_rng(7)
+    clean = np.clip(rng.uniform(0.15, 0.85, size=(64, 64, 3)), 0.0, 1.0).astype(np.float32)
+    dark = clean * 0.05
+    q_clean = float(estimate_q_vis_from_cues(torch.from_numpy(compute_image_quality_cues(clean))).item())
+    q_dark = float(estimate_q_vis_from_cues(torch.from_numpy(compute_image_quality_cues(dark))).item())
+    assert 0.0 <= q_dark < q_clean <= 1.0
+
+
+def test_record_ugv_dataset_dry_run(tmp_path: Path) -> None:
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "record_ugv_dataset.py"
+    spec = importlib.util.spec_from_file_location("record_ugv_dataset", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    class _Args:
+        scene = "test_scene"
+        out_dir = str(tmp_path)
+        duration_sec = 0.5
+        fps = 10.0
+        camera_id = 0
+        img_width = 160
+        img_height = 120
+        jpeg_quality = 85
+        radar_cfg_port = "/dev/null"
+        radar_data_port = "/dev/null"
+        radar_cfg_file = ""
+        chassis_port = "/dev/null"
+        chassis_baud = 115200
+        command = ["测试指令"]
+        dry_run = True
+
+    meta = mod.record_session(_Args())
+    assert meta["num_frames"] == 5
+    scene_dir = tmp_path / "test_scene"
+    assert (scene_dir / "rgb" / "000005.jpg").exists()
+    assert (scene_dir / "radar_tlv" / "000005.npz").exists()
+    assert (scene_dir / "imu_odom.jsonl").exists()
+    assert (scene_dir / "commands.json").exists()

@@ -1,0 +1,60 @@
+diff --git a/uninavid/model/uninavid_arch.py b/uninavid/model/uninavid_arch.py
+index 58cb12b..2af3176 100755
+--- a/uninavid/model/uninavid_arch.py
++++ b/uninavid/model/uninavid_arch.py
+@@ -293,7 +293,7 @@ class UniNaVIDMetaForCausalLM(ABC):
+             if image_counts is not None:
+                 if is_navigation: # Navigation
+                     final_token_nav = final_token_nav[None].expand(len(prompt), -1, -1, -1).flatten(1, 2)
+-                    assert final_token_nav.shape[0] == 1 and final_token_nav.shape[1] == 64 and final_token.shape[0] == 1
++                    assert final_token_nav.shape[0] == 1 and 1 <= final_token_nav.shape[1] <= 64 and final_token.shape[0] == 1
+                     
+                     if self.config.run_type == "eval":
+                         final_token, lengths_list = self.online_process_tensor(nav_size)
+@@ -356,7 +356,17 @@ class UniNaVIDMetaForCausalLM(ABC):
+         elif navigation:
+                
+             vis_embed_nav = vis_embed[-1:]
+-            vis_embed_nav = process_grid(vis_embed_nav, 8)
++            radar_selector = getattr(self, "radar_token_selector", None)
++            if radar_selector is not None:
++                sel_out = radar_selector(
++                    vis_embed_nav,
++                    radar_saliency=getattr(self, "_radar_saliency", None),
++                    q_vis=getattr(self, "_radar_q_vis", None),
++                    strategy=getattr(self, "_radar_strategy", "radar_guided"),
++                )
++                vis_embed_nav = sel_out["tokens"]
++            else:
++                vis_embed_nav = process_grid(vis_embed_nav, 8)
+             vis_embed = process_grid(vis_embed, grid_size)
+         
+         else:
+@@ -376,6 +386,18 @@ class UniNaVIDMetaForCausalLM(ABC):
+ 
+ 
+ 
++    def enable_radar_token_selector(self, selector, strategy="radar_guided"):
++        """Attach a training-free RadarGuidedTokenSelector for Tier-1 sparse current-frame pooling."""
++        self.radar_token_selector = selector
++        self._radar_strategy = strategy
++        self._radar_saliency = None
++        self._radar_q_vis = None
++
++    def update_radar_prior(self, radar_saliency=None, q_vis=None):
++        """Inject per-frame (1, 16, 16) 4D radar patch saliency and scalar visual quality q_vis in [0, 1]."""
++        self._radar_saliency = radar_saliency
++        self._radar_q_vis = q_vis
++
+     def update_prompt(self, prompts=None):
+         self.prompts = prompts
+ 
+@@ -501,7 +523,7 @@ class UniNaVIDMetaForCausalLM(ABC):
+                             
+                             assert video_or_not[cur_image_idx] is True  
+                             assert token_idx == 0  
+-                            assert nav_or_not[cur_image_idx][token_idx].shape[0] == 64  
++                            assert 1 <= nav_or_not[cur_image_idx][token_idx].shape[0] <= 64  
+                             cur_new_input_embeds.append(
+                                 self.get_model().embed_tokens(cur_input_ids[:image_token_start]))
+                             seperator_token = self.get_model().embed_tokens(cur_input_ids[image_token_start - 1, None])
