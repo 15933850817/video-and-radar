@@ -28,6 +28,7 @@
 /outputs/
 /checkpoints/
 /weights/
+/third_party/
 *.pt
 *.pth
 *.ckpt
