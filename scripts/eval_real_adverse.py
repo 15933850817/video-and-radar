@@ -49,7 +49,12 @@ WEATHER_DISPLAY = {
 
 
 def discover_weather_dirs(root: Path) -> List[tuple[str, Path]]:
-    base = root / "test" if (root / "test").is_dir() and not (root / "image").exists() else root
+    base = root
+    if not (root / "image").exists():
+        for sub in ("test", "val"):
+            if (root / sub).is_dir():
+                base = root / sub
+                break
     order = [
         "fog",
         "rain",
