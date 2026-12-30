@@ -339,3 +339,90 @@ class RadarGuidedTokenSelector(nn.Module):
             "selected_indices": topk_idx,
             "gate": gate,
         }
+
+
+def build_radar_spatial_prior_prompt(
+    radar_points: np.ndarray,
+    q_vis: float,
+    front_block_dist_m: float = 4.5,
+    side_clear_dist_m: float = 4.0,
+    corridor_half_width_m: float = 1.2,
+    z_min: float = -1.25,
+    z_max: float = 2.0,
+    min_points_per_sector: int = 3,
+    q_vis_trigger: float = 0.22,
+) -> Dict[str, object]:
+    """Generate a compact training-free 4D radar spatial safety prior for frozen Uni-NaVid.
+
+    Only injects a concise physical hint when either:
+      1. A physical obstacle blocks the immediate forward corridor (`x <= front_block_dist_m`, `|y| <= corridor_half_width_m`), OR
+      2. Visual reliability `q_vis` drops below `q_vis_trigger` (fog / darkness / glare).
+    In clean, unobstructed scenes, returns an empty `prompt_suffix=""` so landmark-following instructions are untouched.
+    """
+    pts = np.asarray(radar_points, dtype=np.float32)
+    if pts.ndim != 2 or pts.shape[0] == 0 or pts.shape[1] < 3:
+        return {
+            "front_blocked": False,
+            "front_min_m": 99.0,
+            "left_min_m": 99.0,
+            "right_min_m": 99.0,
+            "recommended_action": "forward",
+            "prompt_suffix": "",
+        }
+
+    x, y, z = pts[:, 0], pts[:, 1], pts[:, 2]
+    valid = np.isfinite(x) & np.isfinite(y) & np.isfinite(z) & (x >= 0.4) & (x <= 15.0) & (z >= z_min) & (z <= z_max)
+    x, y = x[valid], y[valid]
+
+    def _sector_min(mask: np.ndarray) -> float:
+        xs = x[mask]
+        if xs.size < min_points_per_sector:
+            return 99.0
+        # Use 15th percentile to reject single-point multipath outliers
+        return float(np.percentile(xs, 15))
+
+    front_mask = np.abs(y) <= corridor_half_width_m
+    left_mask = (y > corridor_half_width_m) & (y <= corridor_half_width_m + 3.0)
+    right_mask = (y < -corridor_half_width_m) & (y >= -(corridor_half_width_m + 3.0))
+
+    front_min = _sector_min(front_mask)
+    left_min = _sector_min(left_mask)
+    right_min = _sector_min(right_mask)
+    front_blocked = front_min <= front_block_dist_m
+
+    if front_blocked:
+        if left_min >= right_min and left_min >= side_clear_dist_m * 0.6:
+            rec_act = "left"
+        elif right_min > left_min and right_min >= side_clear_dist_m * 0.6:
+            rec_act = "right"
+        else:
+            rec_act = "stop"
+    else:
+        rec_act = "forward"
+
+    # Clean & unobstructed -> do NOT alter landmark instruction
+    if not front_blocked and q_vis >= q_vis_trigger:
+        suffix = ""
+    elif front_blocked:
+        vis_note = "Camera visibility is severely degraded. " if q_vis < q_vis_trigger else ""
+        left_desc = f"clear (>{side_clear_dist_m:.1f}m)" if left_min > side_clear_dist_m else f"obstacle at {left_min:.1f}m"
+        right_desc = f"clear (>{side_clear_dist_m:.1f}m)" if right_min > side_clear_dist_m else f"obstacle at {right_min:.1f}m"
+        suffix = (
+            f" [4D-Radar Safety Prior: {vis_note}FRONT BLOCKED at {front_min:.1f}m; "
+            f"left is {left_desc}, right is {right_desc}. Do NOT output forward; prioritize {rec_act}.]"
+        )
+    else:
+        # Degraded vision (fog/night), but 4D radar confirms forward path is clear
+        suffix = (
+            f" [4D-Radar Safety Prior: Camera visibility is severely degraded, "
+            f"but 4D radar confirms the front corridor is CLEAR (>{front_block_dist_m:.1f}m). Safe to proceed forward.]"
+        )
+
+    return {
+        "front_blocked": bool(front_blocked),
+        "front_min_m": round(front_min, 2),
+        "left_min_m": round(left_min, 2),
+        "right_min_m": round(right_min, 2),
+        "recommended_action": rec_act,
+        "prompt_suffix": suffix,
+    }

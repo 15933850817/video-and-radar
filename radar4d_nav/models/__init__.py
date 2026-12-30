@@ -5,6 +5,7 @@ from .radar4d_encoder import Radar4DPillarEncoder
 from .radar_token_selector import (
     RadarGuidedTokenSelector,
     RadarTokenSelectorConfig,
+    build_radar_spatial_prior_prompt,
     estimate_q_vis_from_cues,
     project_radar_points_to_patch_saliency,
 )
@@ -15,6 +16,7 @@ __all__ = [
     "Radar4DPillarEncoder",
     "RadarGuidedTokenSelector",
     "RadarTokenSelectorConfig",
+    "build_radar_spatial_prior_prompt",
     "estimate_q_vis_from_cues",
     "project_radar_points_to_patch_saliency",
     "QualityAwareGatedFusion",

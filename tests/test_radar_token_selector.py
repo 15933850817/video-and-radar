@@ -146,3 +146,29 @@ def test_depth_to_4d_radar_simulator_projects_obstacle() -> None:
     sal = project_radar_points_to_patch_saliency(pts, proj, (W, H), RadarTokenSelectorConfig())
     assert sal.shape == (16, 16)
     assert float(sal.max()) > 0.0
+
+
+def test_build_radar_spatial_prior_prompt_behavior() -> None:
+    from radar4d_nav.models.radar_token_selector import build_radar_spatial_prior_prompt
+
+    # 1. Clean + clear corridor -> empty prompt suffix (preserves landmark instructions)
+    clear_pts = np.array([[9.0, 0.0, 0.2, 0.0, 10.0, 20.0]] * 5, dtype=np.float32)
+    res_clean_clear = build_radar_spatial_prior_prompt(clear_pts, q_vis=0.6, front_block_dist_m=4.5)
+    assert res_clean_clear["front_blocked"] is False
+    assert res_clean_clear["prompt_suffix"] == ""
+
+    # 2. Fog + clear corridor -> injects clear confirmation
+    res_fog_clear = build_radar_spatial_prior_prompt(clear_pts, q_vis=0.10, front_block_dist_m=4.5)
+    assert res_fog_clear["front_blocked"] is False
+    assert "CLEAR" in str(res_fog_clear["prompt_suffix"])
+
+    # 3. Front blocked at 2.0m, right side blocked at 2.5m, left side clear -> recommends left
+    blocked_pts = np.array(
+        [[2.0, 0.1, 0.3, 0.0, 15.0, 24.0]] * 5 + [[2.5, -2.0, 0.3, 0.0, 12.0, 20.0]] * 5,
+        dtype=np.float32,
+    )
+    res_blocked = build_radar_spatial_prior_prompt(blocked_pts, q_vis=0.10, front_block_dist_m=4.5)
+    assert res_blocked["front_blocked"] is True
+    assert res_blocked["recommended_action"] == "left"
+    assert "FRONT BLOCKED" in str(res_blocked["prompt_suffix"])
+    assert "Do NOT output forward" in str(res_blocked["prompt_suffix"])
