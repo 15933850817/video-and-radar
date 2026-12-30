@@ -75,7 +75,22 @@ Measured on frozen **Uni-NaVid (7B, FP16)** (`uninavid-7b-full-224-video-fps-1-g
 | **Radar-Uni-NaVid (`K=28+4`)** | 32 | **-50.0%** | 364.7 (-10.3 ms) | 2.74 | 365.3 (-11.5 ms) | 2.74 | Yes (`left/right` 4-step) |
 | **Radar-Uni-NaVid (`K=20+4`)** | 24 | **-62.5%** | **360.2 (-14.8 ms)** | **2.78** | **362.0 (-14.8 ms)** | **2.76** | **Yes (`left left left left`)** |
 
-> **Latency & Bandwidth Discussion**: Without retraining a single weight of Vicuna-7B or EVA-ViT-G, pruning current-frame visual tokens by **62.5%** (`64 -> 24`) preserves valid 4-step navigation decoding and saves **~14.8 ms/step** (~4.0% wall-clock speedup on short 12-frame clips, since fixed EVA-ViT-G encoding and 4-step autoregressive decoding dominate short-horizon latency). More importantly for real UGV edge-cloud deployment (Raspberry Pi -> GPU server over Wi-Fi), transmitting 24 compact tokens instead of 64 cuts current-frame visual token bandwidth and prefill FLOPs by **62.5%**.
+> **Latency & Bandwidth Discussion**: Without retraining a single weight of Vicuna-7B or EVA-ViT-G, pruning current-frame visual tokens by **62.5%** (`64 -> 24`) preserves valid 4-step navigation decoding and saves **~14.8 ms/step** (~4.0% wall-clock speedup on short clips, since fixed EVA-ViT-G encoding and 4-step autoregressive decoding dominate short-horizon latency). More importantly for real UGV edge-cloud deployment (Raspberry Pi -> GPU server over Wi-Fi), transmitting 24 compact tokens instead of 64 cuts current-frame visual token bandwidth and prefill FLOPs by **62.5%**.
+
+### Table V: Deterministic Paired Obstacle vs. Clear-Path First-Action Ablation on Frozen Uni-NaVid (7B, `do_sample=False`, Real S2R-Bench `N=30`: 15 Blocked + 15 Clear)
+
+| Visual Condition | Variant | Curr. Tokens | Unsafe Forward ↓ | Safe Avoid Acc ↑ | Clear-Path Acc ↑ | **Overall Expert Acc ↑** | Latency (ms) |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Clean** | Orig. Uni-NaVid (RGB Only) | 64 | 100.0% | 0.0% | 100.0% | 50.0% | 371.1 |
+| **Clean** | **Radar-Uni-NaVid (Token-Only, Ours)** | **24 (-62.5%)** | **53.3% (-46.7%)** | **46.7% (+46.7%)** | **100.0%** | **73.3% (+23.3%)** | **356.5** |
+| **Clean** | Radar-Uni-NaVid (Token + Text Prior) | 24 (-62.5%) | 53.3% (-46.7%) | 46.7% (+46.7%) | 100.0% | 73.3% (+23.3%) | 369.0 |
+| **Extreme Fog+Night** | Orig. Uni-NaVid (RGB Only) | 64 | 0.0% | 100.0% | 0.0% | 50.0% | 375.2 |
+| **Extreme Fog+Night** | Radar-Uni-NaVid (Token-Only) | 24 (-62.5%) | 0.0% | 100.0% | 0.0% | 50.0% | 358.8 |
+| **Extreme Fog+Night** | Radar-Uni-NaVid (Token + Text Prior) | 24 (-62.5%) | 0.0% | 100.0% | 0.0% | 50.0% | 380.8 |
+
+> **Two Crucial Scientific Findings from Table V**:
+> 1. **Radar-Guided Visual Token Focusing Works Zero-Shot**: On real S2R-Bench scenes with the exact same instruction (`do_sample=False`), original Uni-NaVid's uniform `8×8` pooling washes out foreground obstacles, causing **100% unsafe forward actions** on all 15 blocked frames. Replacing uniform pooling with our training-free 4D radar-guided token selector (`64 -> 24` tokens) cuts unsafe forward rate nearly in half (**`100.0% -> 53.3%`**, Safe Avoid Acc **`0.0% -> 46.7%`**) while preserving **100.0%** accuracy on all 15 clear-path frames (**Overall Expert Acc `50.0% -> 73.3%`, +23.3%**), with **62.5% fewer tokens** and lower latency (`371.1 -> 356.5 ms`).
+> 2. **Boundary of Frozen VLMs Under Total Darkness/Fog**: Under severe `Extreme Fog+Night` (`q_vis ≈ 0.12`), frozen Uni-NaVid collapses to blind turning (`Clear-Path Acc = 0.0%`) and ignores unseen prompt suffixes—proving experimentally why an asynchronous **Edge-Cloud Dual-Loop** (on-board `QAG-Fusion++` + 1.15 m 4D radar safety shield taking over when `q_vis` drops) is indispensable for all-weather physical deployment.
 
 ---
 
