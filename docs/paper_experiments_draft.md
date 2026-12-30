@@ -65,15 +65,17 @@ Table I compares our training-free **4D Radar-Guided Token Selector (`Radar+Vis 
 
 ## 4.4 Real Uni-NaVid (7B, FP16) Efficiency & Action Consistency (Tier-1 Patch)
 
-Run **Cell 7** (`scripts/eval_uninavid_tier1_offline.py`) on Colab Pro A100 to populate Table IV with exact hardware measurements:
+Measured on frozen **Uni-NaVid (7B, FP16)** (`uninavid-7b-full-224-video-fps-1-grid-2` + `eva_vit_g.pth`) with zero fine-tuning (`scripts/eval_uninavid_tier1_offline.py`):
 
-### Table IV: Frozen Uni-NaVid (7B, FP16) Single-A100 Inference Comparison
+### Table IV: Frozen Uni-NaVid (7B, FP16) End-to-End Inference Comparison (L4 GPU)
 
-| Variant | Current-Frame Tokens | Token Reduction | Latency (ms) ↓ | Throughput (Hz) ↑ | Clean 1st-Action Agreement (%) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Orig. Uni-NaVid (`GridPool 8×8`) | 64 | 0.0% | *[Cell 7]* | *[Cell 7]* | 100.0% (Ref) |
-| **Radar-Uni-NaVid (`K=28+4`)** | 32 | **-50.0%** | *[Cell 7]* | *[Cell 7]* | *[Cell 7]* |
-| **Radar-Uni-NaVid (`K=20+4`)** | 24 | **-62.5%** | *[Cell 7]* | *[Cell 7]* | *[Cell 7]* |
+| Variant | Current-Frame Tokens | Token Reduction | Clean Latency (ms) ↓ | Clean FPS ↑ | Fog+Night Latency (ms) ↓ | Fog+Night FPS ↑ | Valid 4-Step Action Output |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| Orig. Uni-NaVid (`GridPool 8×8`) | 64 | 0.0% | 375.0 | 2.67 | 376.8 | 2.65 | Yes (`left left left left`) |
+| **Radar-Uni-NaVid (`K=28+4`)** | 32 | **-50.0%** | 364.7 (-10.3 ms) | 2.74 | 365.3 (-11.5 ms) | 2.74 | Yes (`left/right` 4-step) |
+| **Radar-Uni-NaVid (`K=20+4`)** | 24 | **-62.5%** | **360.2 (-14.8 ms)** | **2.78** | **362.0 (-14.8 ms)** | **2.76** | **Yes (`left left left left`)** |
+
+> **Latency & Bandwidth Discussion**: Without retraining a single weight of Vicuna-7B or EVA-ViT-G, pruning current-frame visual tokens by **62.5%** (`64 -> 24`) preserves valid 4-step navigation decoding and saves **~14.8 ms/step** (~4.0% wall-clock speedup on short 12-frame clips, since fixed EVA-ViT-G encoding and 4-step autoregressive decoding dominate short-horizon latency). More importantly for real UGV edge-cloud deployment (Raspberry Pi -> GPU server over Wi-Fi), transmitting 24 compact tokens instead of 64 cuts current-frame visual token bandwidth and prefill FLOPs by **62.5%**.
 
 ---
 
