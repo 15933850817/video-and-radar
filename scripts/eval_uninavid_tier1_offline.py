@@ -106,6 +106,14 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, object]:
     if str(uninavid_repo) not in sys.path:
         sys.path.insert(0, str(uninavid_repo))
 
+    # Compatibility shim: Uni-NaVid registers "llava" on transformers<=4.31; newer transformers already include "llava".
+    from transformers import AutoConfig, AutoModelForCausalLM
+
+    _orig_cfg_reg = AutoConfig.register.__func__
+    _orig_lm_reg = AutoModelForCausalLM.register.__func__
+    AutoConfig.register = classmethod(lambda cls, model_type, config, exist_ok=True: _orig_cfg_reg(cls, model_type, config, exist_ok=True))
+    AutoModelForCausalLM.register = classmethod(lambda cls, config_class, model_class, exist_ok=True: _orig_lm_reg(cls, config_class, model_class, exist_ok=True))
+
     from offline_eval_uninavid import UniNaVid_Agent  # type: ignore
 
     frames = load_sequence_frames(args.s2r_root, args.num_frames, seed=args.seed)
