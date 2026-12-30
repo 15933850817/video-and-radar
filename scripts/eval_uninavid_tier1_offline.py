@@ -109,10 +109,10 @@ def run_benchmark(args: argparse.Namespace) -> Dict[str, object]:
     # Compatibility shim: Uni-NaVid registers "llava" on transformers<=4.31; newer transformers already include "llava".
     from transformers import AutoConfig, AutoModelForCausalLM
 
-    _orig_cfg_reg = AutoConfig.register.__func__
-    _orig_lm_reg = AutoModelForCausalLM.register.__func__
-    AutoConfig.register = classmethod(lambda cls, model_type, config, exist_ok=True: _orig_cfg_reg(cls, model_type, config, exist_ok=True))
-    AutoModelForCausalLM.register = classmethod(lambda cls, config_class, model_class, exist_ok=True: _orig_lm_reg(cls, config_class, model_class, exist_ok=True))
+    _orig_cfg_reg = AutoConfig.register
+    _orig_lm_reg = AutoModelForCausalLM.register
+    AutoConfig.register = staticmethod(lambda model_type, config, exist_ok=True: _orig_cfg_reg(model_type, config, exist_ok=True))
+    AutoModelForCausalLM.register = staticmethod(lambda config_class, model_class, exist_ok=True: _orig_lm_reg(config_class, model_class, exist_ok=True))
 
     from offline_eval_uninavid import UniNaVid_Agent  # type: ignore
 
