@@ -229,10 +229,13 @@ class QAGFusionPlusPlus(nn.Module):
         rad_clean = rad_bev * m_denoise
 
         # Step 3: Reverse Pathway (Pre-Attenuated Vision + Complementary Gating)
-        vis_clean = vis_bev * q_vis
+        # Use smooth sqrt(q_vis) so clean frames retain full semantic contribution (alpha_vis ~ 0.45-0.55)
+        # while severely degraded/blackout frames (q_vis -> 0) still suppress corrupted vision strongly.
+        q_vis_eff = torch.sqrt(q_vis.clamp(min=1e-4))
+        vis_clean = vis_bev * q_vis_eff
         gate_in = torch.cat([vis_clean, rad_clean, q_vis, q_rad], dim=1)
-        raw_g_vis = torch.sigmoid(self.vis_gate_conv(gate_in)) * q_vis * fov_mask
-        raw_g_rad = torch.sigmoid(self.rad_gate_conv(gate_in)) * (0.25 + 0.75 * q_rad)
+        raw_g_vis = torch.sigmoid(self.vis_gate_conv(gate_in)) * q_vis_eff * fov_mask
+        raw_g_rad = torch.sigmoid(self.rad_gate_conv(gate_in)) * (0.20 + 0.80 * q_rad)
 
         denom = raw_g_vis + raw_g_rad + 1e-5
         alpha_vis = raw_g_vis / denom
@@ -241,7 +244,7 @@ class QAGFusionPlusPlus(nn.Module):
         f_blend = alpha_vis * vis_clean + alpha_rad * rad_clean
         f_cross = self.cross_interact(torch.cat([vis_clean, rad_clean], dim=1))
         f_vis_sem = self.vis_sem_proj(vis_clean)
-        f_fused = self.post_refine(f_blend + q_vis * (f_cross + 0.55 * f_vis_sem))
+        f_fused = self.post_refine(f_blend + q_vis_eff * (f_cross + 0.65 * f_vis_sem))
 
         return {
             "fused_bev": f_fused,
