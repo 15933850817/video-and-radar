@@ -172,22 +172,53 @@ def test_derive_expert_nav_target_cases() -> None:
     assert derive_expert_nav_target([front_box, left_box, right_box], block_dist_m=12.0) == (True, "stop stop stop stop", 7.0)
 
 
-def test_radar64_adapter_zero_radar_grid_still_trains_with_valid_1() -> None:
+def test_radar64_adapter_masked_zero_radar_has_exact_zero_residual_and_no_shortcut() -> None:
+    torch.manual_seed(7)
     for mode in ("fixed", "dynamic_gate"):
         cfg = Radar64AdapterConfig(grid_h=8, grid_w=8, hidden_dim=32, embed_dim=64, fusion_mode=mode)
         adapter = Radar64ResidualAdapter(cfg)
-        vis_fp16 = torch.randn(1, 64, 64, dtype=torch.float16)
+        with torch.no_grad():
+            for p in adapter.radar_encoder.parameters():
+                p.normal_(0.0, 0.1)
+            adapter.out_proj.weight.normal_(0.0, 0.05)
+            adapter.out_proj.bias.fill_(0.03)
+            if adapter.gate_net is not None:
+                for p in adapter.gate_net.parameters():
+                    p.normal_(0.0, 0.1)
+
+        vis = torch.randn(1, 64, 64, dtype=torch.float32)
         zero_rad = torch.zeros(1, 8, 8, 8, dtype=torch.float32)
         qv = torch.rand(1, 4, 8, 8, dtype=torch.float32)
-        backbone = torch.nn.Linear(64, 8).half()
-        for p in backbone.parameters():
-            p.requires_grad = False
+        out = adapter(vis, radar_grid=zero_rad, q_vis_grid=qv, radar_valid=torch.tensor([1.0]))
+        assert adapter.last_diagnostics["delta_norm"] == 0.0
+        assert adapter.last_diagnostics["mean_vis_keep"] == 1.0
+        assert adapter.last_diagnostics["mean_rad_presence"] == 0.0
+        assert torch.allclose(out, vis, atol=1e-5)
 
-        adapter.zero_grad(set_to_none=True)
-        out = adapter(vis_fp16, radar_grid=zero_rad, q_vis_grid=qv, radar_valid=torch.tensor([1.0]))
-        loss = backbone(out).float().pow(2).mean()
-        assert loss.requires_grad is True
-        loss.backward()
-        assert adapter.out_proj.weight.grad is not None
-        assert torch.isfinite(adapter.out_proj.weight.grad).all()
-        assert float(adapter.out_proj.weight.grad.abs().sum().item()) > 0.0
+
+def test_radar64_adapter_dynamic_gate_receives_nonzero_gradients_step0() -> None:
+    torch.manual_seed(11)
+    cfg = Radar64AdapterConfig(grid_h=8, grid_w=8, hidden_dim=32, embed_dim=64, fusion_mode="dynamic_gate")
+    adapter = Radar64ResidualAdapter(cfg)
+    vis_fp16 = torch.randn(1, 64, 64, dtype=torch.float16)
+    rad = torch.zeros(1, 8, 8, 8, dtype=torch.float32)
+    # Realistic occupied radar frame (6 occupied cells)
+    rad[0, 0, 3:5, 2:5] = 1.0
+    rad[0, 2, 3:5, 2:5] = 0.6
+    qv = torch.rand(1, 4, 8, 8, dtype=torch.float32)
+    backbone = torch.nn.Linear(64, 8).half()
+    for p in backbone.parameters():
+        p.requires_grad = False
+
+    adapter.zero_grad(set_to_none=True)
+    out = adapter(vis_fp16, radar_grid=rad, q_vis_grid=qv, radar_valid=torch.tensor([1.0]))
+    loss = backbone(out).float().pow(2).mean()
+    assert loss.requires_grad is True
+    loss.backward()
+    assert adapter.out_proj.weight.grad is not None
+    assert torch.isfinite(adapter.out_proj.weight.grad).all()
+    assert float(adapter.out_proj.weight.grad.abs().sum().item()) > 0.0
+    assert adapter.gate_net is not None
+    assert adapter.gate_net[0].weight.grad is not None
+    assert torch.isfinite(adapter.gate_net[0].weight.grad).all()
+    assert float(adapter.gate_net[0].weight.grad.abs().sum().item()) > 0.0

@@ -551,7 +551,19 @@ def train_one_mode(
     n_params = sum(p.numel() for p in adapter.parameters() if p.requires_grad)
     print(f"\n==================== TRAINING 64-TOK ADAPTER: {fusion_mode.upper()} ({n_params:,} trainable fp32 params) ====================")
 
-    optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if adapter.gate_net is not None:
+        gate_param_ids = {id(p) for p in adapter.gate_net.parameters()}
+        non_gate_params = [p for p in adapter.parameters() if id(p) not in gate_param_ids]
+        gate_params = [p for p in adapter.parameters() if id(p) in gate_param_ids]
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": non_gate_params, "lr": args.lr},
+                {"params": gate_params, "lr": args.lr * 3.0},
+            ],
+            weight_decay=args.weight_decay,
+        )
+    else:
+        optimizer = torch.optim.AdamW(adapter.parameters(), lr=args.lr, weight_decay=args.weight_decay)
     total_opt_steps = max(1, math.ceil((len(train_samples) * args.epochs) / max(args.grad_accum, 1)))
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_opt_steps)
 
@@ -598,11 +610,6 @@ def train_one_mode(
             if r_u < 0.35:
                 cond_name = "clean"
                 sev = 0.0
-                # Keep radar_valid=1.0 during training (architectural bypass radar_valid=0 has zero gradient
-                # by construction); instead feed an empty radar grid on 15% of clean frames so the adapter
-                # learns not to corrupt clean visual tokens when a valid scan has no returns.
-                if rng.random() < 0.15:
-                    r_grid_step = np.zeros_like(s.radar_grid)
             elif r_u < 0.85:
                 cond_name = str(rng.choice(["fog", "night", "glare", "extreme_fog_night"]))
                 sev = float(rng.uniform(0.55, 0.95))
@@ -704,10 +711,10 @@ def main() -> None:
     parser.add_argument("--test-root", type=str, required=True)
     parser.add_argument("--fusion-modes", nargs="+", choices=["fixed", "dynamic_gate"], default=["fixed", "dynamic_gate"])
     parser.add_argument("--fixed-rad-scale", type=float, default=1.0)
-    parser.add_argument("--max-train-per-class", type=int, default=120)
-    parser.add_argument("--max-val-per-class", type=int, default=30)
-    parser.add_argument("--max-test-per-class", type=int, default=25)
-    parser.add_argument("--block-dist-m", type=float, default=12.0)
+    parser.add_argument("--max-train-per-class", type=int, default=140)
+    parser.add_argument("--max-val-per-class", type=int, default=27)
+    parser.add_argument("--max-test-per-class", type=int, default=50)
+    parser.add_argument("--block-dist-m", type=float, default=18.0)
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-4)

@@ -40,6 +40,7 @@ class Radar64AdapterConfig:
     z_max: float = 2.2
     min_range_m: float = 0.4
     max_range_m: float = 55.0
+    zero_center_empty_radar: bool = True
 
     def __post_init__(self) -> None:
         if self.fusion_mode not in ("fixed", "dynamic_gate"):
@@ -193,13 +194,15 @@ class Radar64ResidualAdapter(nn.Module):
             # Gate input: [q_vis_grid (4 ch), radar_occ (1 ch), radar_nearness (1 ch)] = 6 ch
             self.gate_net = nn.Sequential(
                 nn.Conv2d(c.q_vis_channels + 2, 32, kernel_size=3, padding=1),
+                nn.GroupNorm(4, 32),
                 nn.SiLU(inplace=True),
                 nn.Conv2d(32, 2, kernel_size=1),
             )
-            # Bias init: vis_suppress ~ sigmoid(-3.0) ≈ 0.047 (keep ~0.95 vision); rad_gain ~ 2*sigmoid(0)=1.0
-            nn.init.zeros_(self.gate_net[-1].weight)
+            # Small non-zero init lets gate_net[0] receive gradients immediately from step 1.
+            # Bias init: vis_suppress ~ sigmoid(-2.8) ≈ 0.057 (vis_keep ≈ 0.943); rad_gain ~ 2*sigmoid(0)=1.0.
+            nn.init.normal_(self.gate_net[-1].weight, mean=0.0, std=0.02)
             with torch.no_grad():
-                self.gate_net[-1].bias[0] = -3.0
+                self.gate_net[-1].bias[0] = -2.8
                 self.gate_net[-1].bias[1] = 0.0
         else:
             self.gate_net = None
@@ -227,6 +230,7 @@ class Radar64ResidualAdapter(nn.Module):
                 "post_shape": list(vis_embed_nav.shape),
                 "radar_valid": 0.0,
                 "bypassed": True,
+                "mean_rad_presence": 0.0,
                 "mean_vis_keep": 1.0,
                 "mean_rad_gain": 0.0,
                 "delta_norm": 0.0,
@@ -242,6 +246,7 @@ class Radar64ResidualAdapter(nn.Module):
                     "post_shape": list(vis_embed_nav.shape),
                     "radar_valid": 0.0,
                     "bypassed": True,
+                    "mean_rad_presence": 0.0,
                     "mean_vis_keep": 1.0,
                     "mean_rad_gain": 0.0,
                     "delta_norm": 0.0,
@@ -259,12 +264,27 @@ class Radar64ResidualAdapter(nn.Module):
 
         enc = self.radar_encoder(rad_f32)  # (B, hidden_dim, 8, 8)
         seq = enc.flatten(2).transpose(1, 2)  # (B, 64, hidden_dim)
-        delta_rad = self.out_proj(self.norm(seq))  # (B, 64, embed_dim)
+        delta_raw = self.out_proj(self.norm(seq))  # (B, 64, embed_dim)
+        if self.cfg.zero_center_empty_radar:
+            zero_rad = torch.zeros(
+                (1, self.cfg.in_channels, self.cfg.grid_h, self.cfg.grid_w),
+                device=param_device,
+                dtype=torch.float32,
+            )
+            enc_zero = self.radar_encoder(zero_rad)
+            delta_zero = self.out_proj(self.norm(enc_zero.flatten(2).transpose(1, 2)))
+            delta_rad = delta_raw - delta_zero
+        else:
+            delta_rad = delta_raw
+
+        rad_occ_sum = rad_f32[:, 0:1].abs().sum(dim=(1, 2, 3))
+        rad_presence = torch.tanh(rad_occ_sum).reshape(B, 1, 1)
+        eff_valid = valid_f32 * rad_presence
 
         if self.cfg.fusion_mode == "fixed":
             rad_gain = torch.full((B, expected_n, 1), float(self.cfg.fixed_rad_scale), device=param_device, dtype=torch.float32)
             vis_keep = torch.ones((B, expected_n, 1), device=param_device, dtype=torch.float32)
-            out_f32 = vis_f32 + valid_f32 * (rad_gain * delta_rad)
+            out_f32 = vis_f32 + eff_valid * (rad_gain * delta_rad)
         else:
             assert self.gate_net is not None
             if q_vis_grid is None:
@@ -279,8 +299,8 @@ class Radar64ResidualAdapter(nn.Module):
             raw_gate = self.gate_net(gate_in).flatten(2).transpose(1, 2)  # (B, 64, 2)
             vis_suppress = torch.sigmoid(raw_gate[:, :, 0:1])
             rad_gain = 2.0 * torch.sigmoid(raw_gate[:, :, 1:2])
-            vis_keep = 1.0 - valid_f32 * vis_suppress
-            out_f32 = vis_keep * vis_f32 + valid_f32 * (rad_gain * delta_rad)
+            vis_keep = 1.0 - eff_valid * vis_suppress
+            out_f32 = vis_keep * vis_f32 + eff_valid * (rad_gain * delta_rad)
 
         # Guarantee exact elementwise pass-through for invalid rows in mixed batches
         if radar_valid is not None and not bool((valid_f32 > 0.0).all().item()):
@@ -291,8 +311,9 @@ class Radar64ResidualAdapter(nn.Module):
             "post_shape": list(out_f32.shape),
             "radar_valid": float(valid_f32.mean().item()),
             "bypassed": False,
+            "mean_rad_presence": round(float(rad_presence.mean().item()), 4),
             "mean_vis_keep": round(float(vis_keep.mean().item()), 4),
             "mean_rad_gain": round(float(rad_gain.mean().item()), 4),
-            "delta_norm": round(float((valid_f32 * rad_gain * delta_rad).norm(dim=-1).mean().item()), 5),
+            "delta_norm": round(float((eff_valid * rad_gain * delta_rad).norm(dim=-1).mean().item()), 5),
         }
         return out_f32.to(device=vis_embed_nav.device, dtype=orig_dtype)
