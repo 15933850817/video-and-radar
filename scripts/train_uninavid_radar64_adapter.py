@@ -562,14 +562,12 @@ def train_one_mode(
     val_history: List[Dict[str, float]] = []
     rng = np.random.default_rng(args.seed)
 
-    # Enable gradient checkpointing on frozen LlamaModel if supported to stay within L4 24GB
+    # Enable non-reentrant gradient checkpointing on frozen LlamaModel if supported to stay within L4 24GB
     inner_model = agent.model.get_model()
     try:
-        agent.model.gradient_checkpointing_enable()
+        agent.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     except Exception:
         pass
-    if hasattr(inner_model, "gradient_checkpointing"):
-        inner_model.gradient_checkpointing = True
 
     agent.model.config.run_type = "train"
     agent.model.config.use_cache = False
@@ -596,26 +594,29 @@ def train_one_mode(
         for step_idx, sample_i in enumerate(order):
             s = train_samples[int(sample_i)]
             r_u = float(rng.random())
+            r_grid_step = s.radar_grid
             if r_u < 0.35:
                 cond_name = "clean"
                 sev = 0.0
-                radar_valid = 0.0 if rng.random() < 0.15 else 1.0
+                # Keep radar_valid=1.0 during training (architectural bypass radar_valid=0 has zero gradient
+                # by construction); instead feed an empty radar grid on 15% of clean frames so the adapter
+                # learns not to corrupt clean visual tokens when a valid scan has no returns.
+                if rng.random() < 0.15:
+                    r_grid_step = np.zeros_like(s.radar_grid)
             elif r_u < 0.85:
                 cond_name = str(rng.choice(["fog", "night", "glare", "extreme_fog_night"]))
                 sev = float(rng.uniform(0.55, 0.95))
-                radar_valid = 1.0
             else:
                 cond_name = "blackout"
                 sev = 1.0
-                radar_valid = 1.0
 
             rgb_u8, cues_8x8 = apply_condition(s.rgb_u8, cond_name, proxy_depth, rng, severity=sev)
             input_ids, labels, question = build_training_tensors(agent, prompt_str, s.target_text)
             imgs = agent.process_images([rgb_u8])
             agent.model.update_radar_64_inputs(
-                radar_grid=torch.from_numpy(s.radar_grid).unsqueeze(0).to(device),
+                radar_grid=torch.from_numpy(r_grid_step).unsqueeze(0).to(device),
                 q_vis_grid=torch.from_numpy(cues_8x8).unsqueeze(0).to(device),
-                radar_valid=torch.tensor([radar_valid], device=device),
+                radar_valid=torch.tensor([1.0], device=device),
             )
 
             out = agent.model(
@@ -625,6 +626,11 @@ def train_one_mode(
                 prompts=[[question]],
                 use_cache=False,
             )
+            if not out.loss.requires_grad:
+                raise RuntimeError(
+                    f"out.loss has no grad_fn (mode={fusion_mode}, epoch={ep}, step={step_idx}, "
+                    f"trainable_params={n_params}, adapter_diag={adapter.last_diagnostics})."
+                )
             loss = out.loss / max(args.grad_accum, 1)
             loss.backward()
             loss_sum += float(out.loss.detach().item())

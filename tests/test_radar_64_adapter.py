@@ -170,3 +170,24 @@ def test_derive_expert_nav_target_cases() -> None:
 
     # 5. Front, left, and right all tightly blocked -> stop
     assert derive_expert_nav_target([front_box, left_box, right_box], block_dist_m=12.0) == (True, "stop stop stop stop", 7.0)
+
+
+def test_radar64_adapter_zero_radar_grid_still_trains_with_valid_1() -> None:
+    for mode in ("fixed", "dynamic_gate"):
+        cfg = Radar64AdapterConfig(grid_h=8, grid_w=8, hidden_dim=32, embed_dim=64, fusion_mode=mode)
+        adapter = Radar64ResidualAdapter(cfg)
+        vis_fp16 = torch.randn(1, 64, 64, dtype=torch.float16)
+        zero_rad = torch.zeros(1, 8, 8, 8, dtype=torch.float32)
+        qv = torch.rand(1, 4, 8, 8, dtype=torch.float32)
+        backbone = torch.nn.Linear(64, 8).half()
+        for p in backbone.parameters():
+            p.requires_grad = False
+
+        adapter.zero_grad(set_to_none=True)
+        out = adapter(vis_fp16, radar_grid=zero_rad, q_vis_grid=qv, radar_valid=torch.tensor([1.0]))
+        loss = backbone(out).float().pow(2).mean()
+        assert loss.requires_grad is True
+        loss.backward()
+        assert adapter.out_proj.weight.grad is not None
+        assert torch.isfinite(adapter.out_proj.weight.grad).all()
+        assert float(adapter.out_proj.weight.grad.abs().sum().item()) > 0.0
