@@ -1,5 +1,5 @@
 diff --git a/uninavid/model/uninavid_arch.py b/uninavid/model/uninavid_arch.py
-index 58cb12b..2af3176 100755
+index 58cb12b..e96ee30 100755
 --- a/uninavid/model/uninavid_arch.py
 +++ b/uninavid/model/uninavid_arch.py
 @@ -293,7 +293,7 @@ class UniNaVIDMetaForCausalLM(ABC):
@@ -30,7 +30,20 @@ index 58cb12b..2af3176 100755
              vis_embed = process_grid(vis_embed, grid_size)
          
          else:
-@@ -376,6 +386,18 @@ class UniNaVIDMetaForCausalLM(ABC):
+@@ -372,10 +382,44 @@ class UniNaVIDMetaForCausalLM(ABC):
+               
+         vis_embed_nav = self.get_model().mm_projector(vis_embed_nav) if navigation else None
+ 
++        radar_64_adapter = getattr(self, "radar_64_adapter", None)
++        if navigation and radar_64_adapter is not None:
++            vis_embed_nav = radar_64_adapter(
++                vis_embed_nav,
++                radar_grid=getattr(self, "_radar_grid_8x8", None),
++                q_vis_grid=getattr(self, "_radar_q_vis_grid_8x8", None),
++                radar_valid=getattr(self, "_radar_valid", None),
++            )
++
+         return vis_embed, vis_embed_nav
  
  
  
@@ -46,15 +59,28 @@ index 58cb12b..2af3176 100755
 +        self._radar_saliency = radar_saliency
 +        self._radar_q_vis = q_vis
 +
++    def enable_radar_64_adapter(self, adapter):
++        """Attach a bypass-safe 64-token 4D radar residual adapter preserving (1, 64, 4096) interface."""
++        self.radar_64_adapter = adapter
++        self._radar_grid_8x8 = None
++        self._radar_q_vis_grid_8x8 = None
++        self._radar_valid = None
++
++    def update_radar_64_inputs(self, radar_grid=None, q_vis_grid=None, radar_valid=None):
++        """Inject calibrated (B, 8, 8, 8) 4D radar grid, (B, 4, 8, 8) quality cues, and (B,) validity flag."""
++        self._radar_grid_8x8 = radar_grid
++        self._radar_q_vis_grid_8x8 = q_vis_grid
++        self._radar_valid = radar_valid
++
      def update_prompt(self, prompts=None):
          self.prompts = prompts
  
-@@ -501,7 +523,7 @@ class UniNaVIDMetaForCausalLM(ABC):
+@@ -501,7 +545,7 @@ class UniNaVIDMetaForCausalLM(ABC):
                              
                              assert video_or_not[cur_image_idx] is True  
                              assert token_idx == 0  
 -                            assert nav_or_not[cur_image_idx][token_idx].shape[0] == 64  
-+                            assert 1 <= nav_or_not[cur_image_idx][token_idx].shape[0] <= 64  
++                            assert 1 <= nav_or_not[cur_image_idx][token_idx].shape[0] <= 64
                              cur_new_input_embeds.append(
                                  self.get_model().embed_tokens(cur_input_ids[:image_token_start]))
                              seperator_token = self.get_model().embed_tokens(cur_input_ids[image_token_start - 1, None])

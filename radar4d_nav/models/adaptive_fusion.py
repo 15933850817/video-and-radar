@@ -138,6 +138,7 @@ class QAGFusionPlusPlus(nn.Module):
     ) -> None:
         super().__init__()
         self.feat_dim = feat_dim
+        self.gate_override_mode: str = "dynamic"
 
         # 1. Self-Supervised Heteroscedastic Uncertainty Estimator -> s_vis = log(sigma_vis^2)
         self.vis_logvar_net = nn.Sequential(
@@ -241,10 +242,36 @@ class QAGFusionPlusPlus(nn.Module):
         alpha_vis = raw_g_vis / denom
         alpha_rad = raw_g_rad / denom
 
-        f_blend = alpha_vis * vis_clean + alpha_rad * rad_clean
-        f_cross = self.cross_interact(torch.cat([vis_clean, rad_clean], dim=1))
-        f_vis_sem = self.vis_sem_proj(vis_clean)
-        f_fused = self.post_refine(f_blend + q_vis_eff * (f_cross + 0.65 * f_vis_sem))
+        override = getattr(self, "gate_override_mode", "dynamic")
+        if override == "dynamic":
+            f_blend = alpha_vis * vis_clean + alpha_rad * rad_clean
+            f_cross = self.cross_interact(torch.cat([vis_clean, rad_clean], dim=1))
+            f_vis_sem = self.vis_sem_proj(vis_clean)
+            f_fused = self.post_refine(f_blend + q_vis_eff * (f_cross + 0.65 * f_vis_sem))
+        elif override == "fixed_50_50":
+            q_fixed = 0.5 * fov_mask
+            alpha_vis = 0.5 * fov_mask
+            alpha_rad = 1.0 - alpha_vis
+            m_denoise = torch.ones_like(m_denoise)
+            vis_fixed = vis_bev * q_fixed
+            f_blend = alpha_vis * vis_fixed + alpha_rad * rad_bev
+            f_cross = self.cross_interact(torch.cat([vis_fixed, rad_bev], dim=1))
+            f_vis_sem = self.vis_sem_proj(vis_fixed)
+            f_fused = self.post_refine(f_blend + q_fixed * (f_cross + 0.65 * f_vis_sem))
+        elif override == "zero_vision_unit_radar":
+            alpha_vis = torch.zeros_like(alpha_vis)
+            alpha_rad = torch.ones_like(alpha_rad)
+            m_denoise = torch.ones_like(m_denoise)
+            f_fused = self.post_refine(rad_bev)
+        elif override == "zero_vision_orig_radar_scale":
+            alpha_vis = torch.zeros_like(alpha_vis)
+            m_denoise = torch.ones_like(m_denoise)
+            f_fused = self.post_refine(alpha_rad * rad_bev)
+        else:
+            raise ValueError(
+                f"Unknown gate_override_mode '{override}'; expected one of "
+                "('dynamic', 'fixed_50_50', 'zero_vision_unit_radar', 'zero_vision_orig_radar_scale')"
+            )
 
         return {
             "fused_bev": f_fused,
