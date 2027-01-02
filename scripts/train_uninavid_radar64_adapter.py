@@ -46,6 +46,7 @@ from radar4d_nav.geometry.calibration import BEVGridConfig
 from radar4d_nav.models.radar_64_adapter import (
     Radar64AdapterConfig,
     Radar64ResidualAdapter,
+    compute_gate_supervision_loss,
     downsample_quality_cues_to_8x8,
     project_radar_points_to_8x8_grid,
 )
@@ -602,6 +603,7 @@ def train_one_mode(
         order = rng.permutation(len(train_samples))
         optimizer.zero_grad(set_to_none=True)
         loss_sum = 0.0
+        gate_loss_sum = 0.0
 
         for step_idx, sample_i in enumerate(order):
             s = train_samples[int(sample_i)]
@@ -638,7 +640,17 @@ def train_one_mode(
                     f"out.loss has no grad_fn (mode={fusion_mode}, epoch={ep}, step={step_idx}, "
                     f"trainable_params={n_params}, adapter_diag={adapter.last_diagnostics})."
                 )
-            loss = out.loss / max(args.grad_accum, 1)
+            sample_w = float(args.blocked_loss_weight) if s.is_blocked else 1.0
+            step_loss = sample_w * out.loss
+            if fusion_mode == "dynamic_gate" and float(args.gate_sup_weight) > 0.0:
+                min_vk = float(args.min_vis_keep_target)
+                tgt_vk = 0.97 if cond_name == "clean" else max(min_vk, 0.97 - (0.97 - min_vk) * sev)
+                tgt_rg = 1.0 + 0.5 * (1.0 - tgt_vk)
+                g_loss = compute_gate_supervision_loss(adapter, tgt_vk, tgt_rg)
+                step_loss = step_loss + float(args.gate_sup_weight) * g_loss
+                gate_loss_sum += float(g_loss.detach().item())
+
+            loss = step_loss / max(args.grad_accum, 1)
             loss.backward()
             loss_sum += float(out.loss.detach().item())
 
@@ -649,6 +661,7 @@ def train_one_mode(
                 optimizer.zero_grad(set_to_none=True)
 
         train_loss = loss_sum / max(len(order), 1)
+        gate_loss_avg = gate_loss_sum / max(len(order), 1)
         val_loss = eval_val_loss(agent, val_samples, args.instruction, proxy_depth, seed=args.seed + 900)
         is_best = val_loss < best_val_loss
         if is_best:
@@ -658,13 +671,15 @@ def train_one_mode(
             {
                 "epoch": ep,
                 "train_loss": round(train_loss, 5),
+                "gate_loss": round(gate_loss_avg, 5),
                 "val_loss": round(val_loss, 5),
                 "saved_best": bool(is_best),
                 "elapsed_sec": round(time.time() - t_ep, 1),
             }
         )
+        g_str = f" | gate_loss={gate_loss_avg:.4f}" if (fusion_mode == "dynamic_gate" and float(args.gate_sup_weight) > 0.0) else ""
         print(
-            f"  [{fusion_mode:<12}] Ep {ep:02d}/{args.epochs} | train_loss={train_loss:.4f} | "
+            f"  [{fusion_mode:<12}] Ep {ep:02d}/{args.epochs} | train_loss={train_loss:.4f}{g_str} | "
             f"val_loss={val_loss:.4f} {'*BEST*' if is_best else ''} | {time.time() - t_ep:.1f}s",
             flush=True,
         )
@@ -719,6 +734,9 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=8)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--weight-decay", type=float, default=1e-2)
+    parser.add_argument("--gate-sup-weight", type=float, default=0.0, help="Explicit visual-reliability supervision weight for dynamic_gate (v3 uses e.g. 0.5)")
+    parser.add_argument("--blocked-loss-weight", type=float, default=1.0, help="CE loss multiplier for front-blocked samples (v3 uses e.g. 1.5)")
+    parser.add_argument("--min-vis-keep-target", type=float, default=0.15, help="Minimum target vis_keep under blackout/severe visual degradation")
     parser.add_argument(
         "--instruction",
         type=str,
@@ -801,6 +819,9 @@ def main() -> None:
             "grad_accum": args.grad_accum,
             "lr": args.lr,
             "weight_decay": args.weight_decay,
+            "gate_sup_weight": args.gate_sup_weight,
+            "blocked_loss_weight": args.blocked_loss_weight,
+            "min_vis_keep_target": args.min_vis_keep_target,
             "seed": args.seed,
             "instruction": args.instruction,
             "train_count": len(train_samples),

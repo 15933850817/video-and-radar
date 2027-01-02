@@ -14,6 +14,7 @@ from radar4d_nav.models.adaptive_fusion import QAGFusionPlusPlus
 from radar4d_nav.models.radar_64_adapter import (
     Radar64AdapterConfig,
     Radar64ResidualAdapter,
+    compute_gate_supervision_loss,
     downsample_quality_cues_to_8x8,
     project_radar_points_to_8x8_grid,
 )
@@ -222,3 +223,48 @@ def test_radar64_adapter_dynamic_gate_receives_nonzero_gradients_step0() -> None
     assert adapter.gate_net[0].weight.grad is not None
     assert torch.isfinite(adapter.gate_net[0].weight.grad).all()
     assert float(adapter.gate_net[0].weight.grad.abs().sum().item()) > 0.0
+
+
+def test_compute_gate_supervision_loss_separates_clean_and_blackout() -> None:
+    torch.manual_seed(42)
+    cfg = Radar64AdapterConfig(grid_h=8, grid_w=8, hidden_dim=32, embed_dim=64, fusion_mode="dynamic_gate")
+    adapter = Radar64ResidualAdapter(cfg)
+    assert adapter.gate_net is not None
+    opt = torch.optim.Adam(adapter.gate_net.parameters(), lr=0.05)
+
+    vis = torch.randn(1, 64, 64, dtype=torch.float32)
+    rad = torch.zeros(1, 8, 8, 8, dtype=torch.float32)
+    rad[0, 0, 3:5, 2:5] = 1.0
+    rad[0, 2, 3:5, 2:5] = 0.7
+
+    qv_clean = torch.full((1, 4, 8, 8), 0.8, dtype=torch.float32)
+    qv_dark = torch.zeros((1, 4, 8, 8), dtype=torch.float32)
+
+    for _ in range(30):
+        opt.zero_grad(set_to_none=True)
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_clean, radar_valid=torch.tensor([1.0]))
+        loss_clean = compute_gate_supervision_loss(adapter, target_vis_keep=0.97, target_rad_gain=1.015)
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_dark, radar_valid=torch.tensor([1.0]))
+        loss_dark = compute_gate_supervision_loss(adapter, target_vis_keep=0.15, target_rad_gain=1.425)
+        (loss_clean + loss_dark).backward()
+        opt.step()
+
+    adapter.eval()
+    with torch.no_grad():
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_clean, radar_valid=torch.tensor([1.0]))
+        vk_clean = float(adapter.last_diagnostics["mean_vis_keep"])
+        rg_clean = float(adapter.last_diagnostics["mean_rad_gain"])
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_dark, radar_valid=torch.tensor([1.0]))
+        vk_dark = float(adapter.last_diagnostics["mean_vis_keep"])
+        rg_dark = float(adapter.last_diagnostics["mean_rad_gain"])
+
+    assert vk_clean > 0.85, f"Expected high vis_keep on clean, got {vk_clean}"
+    assert vk_dark < 0.35, f"Expected low vis_keep on blackout, got {vk_dark}"
+    assert rg_dark > rg_clean + 0.2, f"Expected higher rad_gain on blackout ({rg_dark}) vs clean ({rg_clean})"
+
+    # Bypass must clear live gate tensors and return zero supervision loss
+    adapter(vis, radar_grid=rad, q_vis_grid=qv_dark, radar_valid=torch.tensor([0.0]))
+    assert adapter.last_vis_keep_tensor is None
+    assert adapter.last_rad_gain_tensor is None
+    assert float(compute_gate_supervision_loss(adapter, target_vis_keep=0.15).item()) == 0.0
+

@@ -208,6 +208,8 @@ class Radar64ResidualAdapter(nn.Module):
             self.gate_net = None
 
         self.last_diagnostics: Dict[str, Any] = {}
+        self.last_vis_keep_tensor: Optional[torch.Tensor] = None
+        self.last_rad_gain_tensor: Optional[torch.Tensor] = None
 
     def forward(
         self,
@@ -225,6 +227,8 @@ class Radar64ResidualAdapter(nn.Module):
 
         # Explicit bit-for-bit bypass when radar is absent or marked invalid for all batch items
         if radar_grid is None:
+            self.last_vis_keep_tensor = None
+            self.last_rad_gain_tensor = None
             self.last_diagnostics = {
                 "pre_shape": list(vis_embed_nav.shape),
                 "post_shape": list(vis_embed_nav.shape),
@@ -241,6 +245,8 @@ class Radar64ResidualAdapter(nn.Module):
         if radar_valid is not None:
             rv = radar_valid.reshape(B).to(dtype=torch.float32, device=vis_embed_nav.device)
             if bool((rv <= 0.0).all().item()):
+                self.last_vis_keep_tensor = None
+                self.last_rad_gain_tensor = None
                 self.last_diagnostics = {
                     "pre_shape": list(vis_embed_nav.shape),
                     "post_shape": list(vis_embed_nav.shape),
@@ -306,6 +312,8 @@ class Radar64ResidualAdapter(nn.Module):
         if radar_valid is not None and not bool((valid_f32 > 0.0).all().item()):
             out_f32 = torch.where(valid_f32 > 0.0, out_f32, vis_f32)
 
+        self.last_vis_keep_tensor = vis_keep if self.cfg.fusion_mode == "dynamic_gate" else None
+        self.last_rad_gain_tensor = rad_gain if self.cfg.fusion_mode == "dynamic_gate" else None
         self.last_diagnostics = {
             "pre_shape": list(vis_embed_nav.shape),
             "post_shape": list(out_f32.shape),
@@ -317,3 +325,31 @@ class Radar64ResidualAdapter(nn.Module):
             "delta_norm": round(float((eff_valid * rad_gain * delta_rad).norm(dim=-1).mean().item()), 5),
         }
         return out_f32.to(device=vis_embed_nav.device, dtype=orig_dtype)
+
+
+def compute_gate_supervision_loss(
+    adapter: Radar64ResidualAdapter,
+    target_vis_keep: float,
+    target_rad_gain: Optional[float] = None,
+    rad_gain_weight: float = 0.2,
+) -> torch.Tensor:
+    """Compute explicit visual-reliability supervision loss on `dynamic_gate` outputs.
+
+    During training, clean frames supervise `vis_keep -> ~0.97`, while severely degraded
+    frames (fog/night/glare/blackout) supervise `vis_keep` downward so the adapter relies
+    on radar geometry instead of corrupted visual tokens.
+    """
+    device = adapter.out_proj.weight.device
+    if adapter.cfg.fusion_mode != "dynamic_gate" or adapter.last_vis_keep_tensor is None:
+        return torch.zeros((), device=device, dtype=torch.float32)
+
+    vk = adapter.last_vis_keep_tensor
+    tgt_vk = torch.full_like(vk, float(np.clip(target_vis_keep, 0.0, 1.0)))
+    loss = F.smooth_l1_loss(vk, tgt_vk)
+
+    if target_rad_gain is not None and adapter.last_rad_gain_tensor is not None:
+        rg = adapter.last_rad_gain_tensor
+        tgt_rg = torch.full_like(rg, float(np.clip(target_rad_gain, 0.0, 2.0)))
+        loss = loss + float(rad_gain_weight) * F.smooth_l1_loss(rg, tgt_rg)
+    return loss
+
