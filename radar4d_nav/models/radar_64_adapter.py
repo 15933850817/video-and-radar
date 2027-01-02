@@ -41,6 +41,7 @@ class Radar64AdapterConfig:
     min_range_m: float = 0.4
     max_range_m: float = 55.0
     zero_center_empty_radar: bool = True
+    gate_use_groupnorm: bool = True  # Keep True for v2 compatibility; False preserves global q_vis magnitude (v3.1)
 
     def __post_init__(self) -> None:
         if self.fusion_mode not in ("fixed", "dynamic_gate"):
@@ -192,12 +193,16 @@ class Radar64ResidualAdapter(nn.Module):
 
         if c.fusion_mode == "dynamic_gate":
             # Gate input: [q_vis_grid (4 ch), radar_occ (1 ch), radar_nearness (1 ch)] = 6 ch
-            self.gate_net = nn.Sequential(
-                nn.Conv2d(c.q_vis_channels + 2, 32, kernel_size=3, padding=1),
-                nn.GroupNorm(4, 32),
-                nn.SiLU(inplace=True),
-                nn.Conv2d(32, 2, kernel_size=1),
+            gate_layers = [nn.Conv2d(c.q_vis_channels + 2, 32, kernel_size=3, padding=1)]
+            if c.gate_use_groupnorm:
+                gate_layers.append(nn.GroupNorm(4, 32))
+            gate_layers.extend(
+                [
+                    nn.SiLU(inplace=True),
+                    nn.Conv2d(32, 2, kernel_size=1),
+                ]
             )
+            self.gate_net = nn.Sequential(*gate_layers)
             # Small non-zero init lets gate_net[0] receive gradients immediately from step 1.
             # Bias init: vis_suppress ~ sigmoid(-2.8) ≈ 0.057 (vis_keep ≈ 0.943); rad_gain ~ 2*sigmoid(0)=1.0.
             nn.init.normal_(self.gate_net[-1].weight, mean=0.0, std=0.02)

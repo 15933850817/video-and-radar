@@ -268,3 +268,66 @@ def test_compute_gate_supervision_loss_separates_clean_and_blackout() -> None:
     assert adapter.last_rad_gain_tensor is None
     assert float(compute_gate_supervision_loss(adapter, target_vis_keep=0.15).item()) == 0.0
 
+
+def test_gate_no_groupnorm_preserves_qvis_scale_and_v2_compat() -> None:
+    torch.manual_seed(42)
+    # 1. Default config remains strictly backward-compatible with v2 checkpoints
+    v2_cfg = Radar64AdapterConfig(fusion_mode="dynamic_gate")
+    assert v2_cfg.gate_use_groupnorm is True
+    v2_ckpt = (
+        Path(__file__).resolve().parents[1]
+        / "outputs/colab_results/uninavid_radar64_adapter_v2/checkpoints/radar64_dynamic_gate.pt"
+    )
+    if v2_ckpt.exists():
+        v2_adapter = Radar64ResidualAdapter(v2_cfg)
+        sd = torch.load(str(v2_ckpt), map_location="cpu", weights_only=True)
+        v2_adapter.load_state_dict(sd, strict=True)
+
+    # 2. v3.1 gate_use_groupnorm=False cleanly distinguishes uniform low vs uniform high q_vis
+    cfg = Radar64AdapterConfig(
+        grid_h=8,
+        grid_w=8,
+        hidden_dim=32,
+        embed_dim=64,
+        fusion_mode="dynamic_gate",
+        gate_use_groupnorm=False,
+    )
+    adapter = Radar64ResidualAdapter(cfg)
+    assert adapter.gate_net is not None
+    opt = torch.optim.Adam(adapter.gate_net.parameters(), lr=0.02)
+
+    vis = torch.randn(1, 64, 64, dtype=torch.float32)
+    rad = torch.zeros(1, 8, 8, 8, dtype=torch.float32)
+    rad[0, 0, 3:5, 2:5] = 1.0
+    rad[0, 2, 3:5, 2:5] = 0.7
+
+    qv_clean = torch.full((1, 4, 8, 8), 0.35, dtype=torch.float32)
+    qv_fog = torch.full((1, 4, 8, 8), 0.08, dtype=torch.float32)
+    qv_dark = torch.zeros((1, 4, 8, 8), dtype=torch.float32)
+
+    for _ in range(80):
+        opt.zero_grad(set_to_none=True)
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_clean, radar_valid=torch.tensor([1.0]))
+        l_clean = compute_gate_supervision_loss(adapter, target_vis_keep=0.97, target_rad_gain=1.015)
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_fog, radar_valid=torch.tensor([1.0]))
+        l_fog = compute_gate_supervision_loss(adapter, target_vis_keep=0.28, target_rad_gain=1.36)
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_dark, radar_valid=torch.tensor([1.0]))
+        l_dark = compute_gate_supervision_loss(adapter, target_vis_keep=0.15, target_rad_gain=1.425)
+        (l_clean + l_fog + l_dark).backward()
+        opt.step()
+
+    adapter.eval()
+    with torch.no_grad():
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_clean, radar_valid=torch.tensor([1.0]))
+        vk_clean = float(adapter.last_diagnostics["mean_vis_keep"])
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_fog, radar_valid=torch.tensor([1.0]))
+        vk_fog = float(adapter.last_diagnostics["mean_vis_keep"])
+        adapter(vis, radar_grid=rad, q_vis_grid=qv_dark, radar_valid=torch.tensor([1.0]))
+        vk_dark = float(adapter.last_diagnostics["mean_vis_keep"])
+
+    assert vk_clean > 0.88, f"Expected clean vis_keep > 0.88, got {vk_clean}"
+    assert vk_fog < 0.45, f"Expected fog vis_keep < 0.45, got {vk_fog}"
+    assert vk_dark < 0.28, f"Expected blackout vis_keep < 0.28, got {vk_dark}"
+    assert vk_clean > vk_fog > vk_dark
+
+

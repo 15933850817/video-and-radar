@@ -531,6 +531,82 @@ def evaluate_causal_test(
     return bypass_check, results, paired_diffs
 
 
+def precalibrate_dynamic_gate(
+    adapter: Radar64ResidualAdapter,
+    samples: List[AdapterNavSample],
+    proxy_depth: np.ndarray,
+    device: torch.device,
+    steps: int = 240,
+    min_vis_keep: float = 0.15,
+    lr: float = 5e-3,
+    seed: int = 42,
+) -> Dict[str, Dict[str, float]]:
+    """Fast standalone calibration of `gate_net` on real `q_vis_grid` + `radar_grid` pairs.
+
+    Runs entirely without invoking the frozen 7B LLM (~1-2s total) so `dynamic_gate` starts
+    epoch 1 already separating Clean (`vis_keep ~ 0.97`) from Fog+Night and Blackout
+    (`vis_keep ~ min_vis_keep`) before radar residual weights adapt.
+    """
+    if adapter.gate_net is None or not samples:
+        return {}
+    rng = np.random.default_rng(seed)
+    opt = torch.optim.Adam(adapter.gate_net.parameters(), lr=lr)
+    dummy_vis = torch.zeros((1, adapter.cfg.grid_h * adapter.cfg.grid_w, adapter.cfg.embed_dim), device=device, dtype=torch.float32)
+
+    adapter.gate_net.train()
+    for _ in range(max(1, steps)):
+        s = samples[int(rng.integers(0, len(samples)))]
+        r_u = float(rng.random())
+        if r_u < 0.35:
+            cond_name, sev = "clean", 0.0
+        elif r_u < 0.70:
+            cond_name = str(rng.choice(["fog", "night", "glare", "extreme_fog_night"]))
+            sev = float(rng.uniform(0.55, 0.95))
+        else:
+            cond_name, sev = "blackout", 1.0
+
+        _, cues_8x8 = apply_condition(s.rgb_u8, cond_name, proxy_depth, rng, severity=sev)
+        tgt_vk = 0.97 if cond_name == "clean" else max(min_vis_keep, 0.97 - (0.97 - min_vis_keep) * sev)
+        tgt_rg = 1.0 + 0.5 * (1.0 - tgt_vk)
+
+        opt.zero_grad(set_to_none=True)
+        adapter(
+            dummy_vis,
+            radar_grid=torch.from_numpy(s.radar_grid).unsqueeze(0).to(device),
+            q_vis_grid=torch.from_numpy(cues_8x8).unsqueeze(0).to(device),
+            radar_valid=torch.tensor([1.0], device=device),
+        )
+        loss = compute_gate_supervision_loss(adapter, tgt_vk, tgt_rg)
+        loss.backward()
+        opt.step()
+
+    adapter.gate_net.eval()
+    probe = samples[: min(24, len(samples))]
+    summary: Dict[str, Dict[str, float]] = {}
+    with torch.no_grad():
+        for cond_name in ("clean", "extreme_fog_night", "blackout"):
+            vks: List[float] = []
+            rgs: List[float] = []
+            for i, s in enumerate(probe):
+                if float(s.radar_grid[0].sum()) <= 0.0:
+                    continue
+                _, cues_8x8 = apply_condition(s.rgb_u8, cond_name, proxy_depth, np.random.default_rng(seed + i), severity=0.85)
+                adapter(
+                    dummy_vis,
+                    radar_grid=torch.from_numpy(s.radar_grid).unsqueeze(0).to(device),
+                    q_vis_grid=torch.from_numpy(cues_8x8).unsqueeze(0).to(device),
+                    radar_valid=torch.tensor([1.0], device=device),
+                )
+                vks.append(float(adapter.last_diagnostics["mean_vis_keep"]))
+                rgs.append(float(adapter.last_diagnostics["mean_rad_gain"]))
+            summary[cond_name] = {
+                "mean_vis_keep": round(float(np.mean(vks)), 4) if vks else 0.0,
+                "mean_rad_gain": round(float(np.mean(rgs)), 4) if rgs else 0.0,
+            }
+    print(f"  [Gate Pre-Calib ({steps} steps)] {summary}", flush=True)
+    return summary
+
+
 def train_one_mode(
     agent: Any,
     fusion_mode: str,
@@ -544,13 +620,32 @@ def train_one_mode(
     out_dir: Path,
 ) -> Dict[str, Any]:
     device = agent.model.device
-    cfg = Radar64AdapterConfig(fusion_mode=fusion_mode, fixed_rad_scale=args.fixed_rad_scale)
+    cfg = Radar64AdapterConfig(
+        fusion_mode=fusion_mode,
+        fixed_rad_scale=args.fixed_rad_scale,
+        gate_use_groupnorm=not bool(args.disable_gate_groupnorm),
+    )
     adapter = Radar64ResidualAdapter(cfg).to(device=device, dtype=torch.float32)
     agent.model.enable_radar_token_selector(None)
     agent.model.enable_radar_64_adapter(adapter)
 
     n_params = sum(p.numel() for p in adapter.parameters() if p.requires_grad)
-    print(f"\n==================== TRAINING 64-TOK ADAPTER: {fusion_mode.upper()} ({n_params:,} trainable fp32 params) ====================")
+    print(
+        f"\n==================== TRAINING 64-TOK ADAPTER: {fusion_mode.upper()} "
+        f"({n_params:,} trainable fp32 params, gate_gn={cfg.gate_use_groupnorm}) ===================="
+    )
+
+    gate_precalib_summary: Dict[str, Dict[str, float]] = {}
+    if fusion_mode == "dynamic_gate" and bool(args.precalibrate_gate):
+        gate_precalib_summary = precalibrate_dynamic_gate(
+            adapter=adapter,
+            samples=train_samples,
+            proxy_depth=proxy_depth,
+            device=device,
+            steps=int(args.precalibrate_steps),
+            min_vis_keep=float(args.min_vis_keep_target),
+            seed=args.seed,
+        )
 
     if adapter.gate_net is not None:
         gate_param_ids = {id(p) for p in adapter.gate_net.parameters()}
@@ -708,6 +803,8 @@ def train_one_mode(
     return {
         "fusion_mode": fusion_mode,
         "trainable_params": n_params,
+        "gate_use_groupnorm": cfg.gate_use_groupnorm,
+        "gate_precalibration_summary": gate_precalib_summary,
         "best_val_loss": round(best_val_loss, 5),
         "ckpt_path": str(ckpt_path),
         "val_history": val_history,
@@ -737,6 +834,9 @@ def main() -> None:
     parser.add_argument("--gate-sup-weight", type=float, default=0.0, help="Explicit visual-reliability supervision weight for dynamic_gate (v3 uses e.g. 0.5)")
     parser.add_argument("--blocked-loss-weight", type=float, default=1.0, help="CE loss multiplier for front-blocked samples (v3 uses e.g. 1.5)")
     parser.add_argument("--min-vis-keep-target", type=float, default=0.15, help="Minimum target vis_keep under blackout/severe visual degradation")
+    parser.add_argument("--disable-gate-groupnorm", action="store_true", help="Omit GroupNorm in gate_net to preserve raw q_vis magnitude gap (v3.1)")
+    parser.add_argument("--precalibrate-gate", action="store_true", help="Run fast standalone gate_net pre-calibration before epoch 1 (v3.1)")
+    parser.add_argument("--precalibrate-steps", type=int, default=240, help="Standalone steps for --precalibrate-gate")
     parser.add_argument(
         "--instruction",
         type=str,
@@ -822,6 +922,9 @@ def main() -> None:
             "gate_sup_weight": args.gate_sup_weight,
             "blocked_loss_weight": args.blocked_loss_weight,
             "min_vis_keep_target": args.min_vis_keep_target,
+            "gate_use_groupnorm": not bool(args.disable_gate_groupnorm),
+            "precalibrate_gate": bool(args.precalibrate_gate),
+            "precalibrate_steps": int(args.precalibrate_steps),
             "seed": args.seed,
             "instruction": args.instruction,
             "train_count": len(train_samples),
